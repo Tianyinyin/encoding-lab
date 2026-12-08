@@ -222,12 +222,22 @@ const output = $("output");
 const mode = $("mode");
 const convert = $("convert");
 const status = $("status");
+const useResult = $("useResult");
+
+const recoveryModes = {"u2g":"r-u", "g2u":"r-g"};
+const examples = {
+  "u2g":"你已经被我找到了，桀桀桀",
+  "g2u":"茅",
+  "r-u":"浣犲ソ",
+  "r-g":"é"
+};
+let simulation = null;
 
 const descriptions = {
   "u2g":"将 UTF-8 字节错误地按照 GBK 解码，模拟常见中文乱码。",
   "g2u":"先编码为 GBK，再错误地按照 UTF-8 解码。",
-  "r-u":"将 GBK 乱码重新编码为 GBK 字节，再按 UTF-8 解码。",
-  "r-g":"将 UTF-8 乱码重新编码为 UTF-8 字节，再按 GBK 解码。"
+  "r-u":"粘贴 UTF-8 → GBK 生成的乱码，将它还原为 UTF-8 原文。",
+  "r-g":"粘贴 GBK → UTF-8 生成的乱码，将它还原为 GBK 原文。"
 };
 
 mode.addEventListener("change", () => {
@@ -245,6 +255,49 @@ function rejectReplacement(text) {
       "输入中含有 � 替换字符，无法从这些字符还原原始字节。"
     );
   }
+}
+
+function decodeRecovery(bytes, encoding) {
+  const decoder = new TextDecoder(encoding, {fatal:true, ignoreBOM:true});
+  try {
+    return decoder.decode(bytes);
+  } catch (error) {
+    if (!(error instanceof TypeError)) throw error;
+    throw new Error(`无法按 ${encoding.toUpperCase()} 解码。请检查乱码来源及恢复方向。`);
+  }
+}
+
+function isUtf8Continuation(byte) {
+  return byte >= 0x80 && byte <= 0xbf;
+}
+
+function restoreEuroBytes(bytes) {
+  const restored = new Uint8Array(bytes.length * 2);
+  let length = 0;
+  let remaining = 0;
+  for (let index = 0; index < bytes.length;) {
+    const first = bytes[index];
+    // GBK decodes both 80 and A2 E3 as €. Only A2 E3 can begin a new UTF-8 sequence here.
+    if (first === 0x80 && remaining === 1 && isUtf8Continuation(bytes[index + 1])) {
+      restored[length++] = 0xa2;
+      restored[length++] = 0xe3;
+      remaining = 2;
+      index++;
+      continue;
+    }
+
+    const end = index + (first >= 0x81 ? 2 : 1);
+    for (; index < end; index++) {
+      const byte = bytes[index];
+      restored[length++] = byte;
+      if (isUtf8Continuation(byte)) remaining--;
+      else if (byte >= 0xf0) remaining = 3;
+      else if (byte >= 0xe0) remaining = 2;
+      else if (byte >= 0xc0) remaining = 1;
+      else remaining = 0;
+    }
+  }
+  return restored.subarray(0, length);
 }
 
 function convertText(text, action) {
@@ -269,58 +322,77 @@ function convertText(text, action) {
     const bytes = encode(
       text, gbk, {unmappable:"error"}
     );
-    return new TextDecoder(
-      "utf-8", {fatal:true, ignoreBOM:true}
-    ).decode(bytes);
+    const recovered = decodeRecovery(text.includes("€") ? restoreEuroBytes(bytes) : bytes, "utf-8");
+    // A1 A1 and A3 A0 both decode to U+3000 and fit the same UTF-8 continuation positions.
+    if (text.includes("\u3000")) {
+      throw new Error("这段乱码对应多种可能的 UTF-8 原文。需要原始字节才能确定是哪一种。");
+    }
+    return recovered;
   }
 
   if (action === "r-g") {
-    return new TextDecoder(
-      "gbk", {fatal:true}
-    ).decode(utf8Encoder.encode(text));
+    return decodeRecovery(utf8Encoder.encode(text), "gbk");
   }
 
   throw new Error("未知转换模式");
+}
+
+function setResult(value, count, source = null) {
+  output.value = value;
+  $("resultCount").textContent = count;
+  simulation = source;
+  useResult.textContent = "结果放回输入";
+  if (source) {
+    useResult.textContent = source.original === null ? "放回并切换恢复" : "取回本次原文";
+  }
+}
+
+function canRestore(result, original, recoveryMode) {
+  try {
+    return convertText(result, recoveryMode) === original;
+  } catch {
+    return false;
+  }
 }
 
 convert.addEventListener("click", () => {
   const text = input.value;
 
   if (!text) {
-    output.value = "";
-    $("resultCount").textContent = "等待转换";
+    setResult("", "等待转换");
     status.textContent = "请先输入文本。";
     return;
   }
 
   try {
     const result = convertText(text, mode.value);
-    output.value = result;
+    const recoveryMode = recoveryModes[mode.value];
+    const needsOriginal = recoveryMode && !canRestore(result, text, recoveryMode);
+    const source = recoveryMode ? {recoveryMode, original: needsOriginal ? text : null} : null;
+    setResult(result, Array.from(result).length + " 个字符", source);
 
-    $("resultCount").textContent =
-      Array.from(result).length + " 个字符";
-
-    status.textContent = result.includes("\uFFFD")
-      ? "转换完成。结果含有 �，相应的原始字节已无法从结果还原。"
-      : "转换完成。";
+    status.textContent = "转换完成。";
+    if (needsOriginal) {
+      status.textContent = result.includes("\uFFFD")
+        ? "结果含有 �，无法仅凭乱码还原原始字节。可点击「取回本次原文」。"
+        : "按此方向解码无法还原本次输入。可点击「取回本次原文」。";
+    }
 
   } catch (error) {
-    output.value = "";
-    $("resultCount").textContent = "转换失败";
+    setResult("", "转换失败");
     status.textContent = error.message;
   }
 });
 
 $("example").addEventListener("click", () => {
-  input.value = "你已经被我找到了，桀桀桀";
+  input.value = examples[mode.value];
   input.dispatchEvent(new Event("input"));
 });
 
 $("clear").addEventListener("click", () => {
   input.value = "";
-  output.value = "";
+  setResult("", "等待转换");
   $("count").textContent = "0 个字符";
-  $("resultCount").textContent = "等待转换";
   status.textContent = "已清空。";
 });
 
@@ -340,10 +412,21 @@ $("copy").addEventListener("click", async () => {
   }
 });
 
-$("useResult").addEventListener("click", () => {
+useResult.addEventListener("click", () => {
   if (!output.value) return;
-  input.value = output.value;
+  input.value = simulation?.original ?? output.value;
   input.dispatchEvent(new Event("input"));
+
+  if (simulation?.original != null) {
+    status.textContent = "已将本次模拟前的原文放回输入框。";
+    return;
+  }
+  if (simulation) {
+    mode.value = simulation.recoveryMode;
+    mode.dispatchEvent(new Event("change"));
+    status.textContent = "已放回乱码并切换到恢复模式，点击「开始转换」。";
+    return;
+  }
   status.textContent = "结果已放入输入框。";
 });
 

@@ -249,14 +249,6 @@ input.addEventListener("input", () => {
     Array.from(input.value).length + " 个字符";
 });
 
-function rejectReplacement(text) {
-  if (text.includes("\uFFFD")) {
-    throw new Error(
-      "输入中含有 � 替换字符，无法从这些字符还原原始字节。"
-    );
-  }
-}
-
 function decodeRecovery(bytes, encoding) {
   const decoder = new TextDecoder(encoding, {fatal:true, ignoreBOM:true});
   try {
@@ -300,6 +292,41 @@ function restoreEuroBytes(bytes) {
   return restored.subarray(0, length);
 }
 
+const lossMarker = "〔无法恢复〕";
+
+function recoverWithGaps(text, action) {
+  // A replacement character marks a byte gap. Never decode across it.
+  const encoding = action === "r-u" ? "utf-8" : "gbk";
+  const decoder = new TextDecoder(encoding, {ignoreBOM:true});
+  // In GBK-to-UTF-8 recovery, an ideographic space also has ambiguous bytes.
+  const gaps = action === "r-u" ? /[\uFFFD\u3000]+/ : /\uFFFD+/;
+  return text.split(gaps).map(segment => {
+    if (action === "r-g") return decoder.decode(new TextEncoder().encode(segment));
+    try {
+      const bytes = encode(segment, gbk, {unmappable:"error"});
+      return decoder.decode(segment.includes("€") ? restoreEuroBytes(bytes) : bytes);
+    } catch {
+      // Keep recoverable bytes on either side of an unencodable character.
+      const chunks = [];
+      let buffer = "";
+      for (const character of segment) {
+        try {
+          encode(character, gbk, {unmappable:"error"});
+          buffer += character;
+        } catch {
+          chunks.push(buffer);
+          buffer = "";
+        }
+      }
+      chunks.push(buffer);
+      return chunks.map(chunk => {
+        const bytes = encode(chunk, gbk, {unmappable:"error"});
+        return decoder.decode(chunk.includes("€") ? restoreEuroBytes(bytes) : bytes);
+      }).join("\uFFFD");
+    }
+  }).join("\uFFFD").replace(/\uFFFD+/g, lossMarker);
+}
+
 function convertText(text, action) {
   const utf8Encoder = new TextEncoder();
 
@@ -316,7 +343,9 @@ function convertText(text, action) {
     return new TextDecoder("utf-8", {ignoreBOM:true}).decode(bytes);
   }
 
-  rejectReplacement(text);
+  if ((action === "r-u" || action === "r-g") && text.includes("\uFFFD")) {
+    return recoverWithGaps(text, action);
+  }
 
   if (action === "r-u") {
     const bytes = encode(
@@ -349,7 +378,7 @@ function setResult(value, count, source = null) {
 
 function canRestore(result, original, recoveryMode) {
   try {
-    return convertText(result, recoveryMode) === original;
+    return !result.includes("\uFFFD") && convertText(result, recoveryMode) === original;
   } catch {
     return false;
   }
@@ -371,7 +400,10 @@ convert.addEventListener("click", () => {
     const source = recoveryMode ? {recoveryMode, original: needsOriginal ? text : null} : null;
     setResult(result, Array.from(result).length + " 个字符", source);
 
-    status.textContent = "转换完成。";
+    const hasGaps = (mode.value === "r-u" || mode.value === "r-g") && text.includes("\uFFFD");
+    status.textContent = hasGaps
+      ? "已尝试恢复可读部分。〔无法恢复〕处的原始字节无法从这段乱码确定。"
+      : "转换完成。";
     if (needsOriginal) {
       status.textContent = result.includes("\uFFFD")
         ? "结果含有 �，无法仅凭乱码还原原始字节。可点击「取回本次原文」。"

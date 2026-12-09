@@ -292,8 +292,6 @@ function restoreEuroBytes(bytes) {
   return restored.subarray(0, length);
 }
 
-const lossMarker = "〔无法恢复〕";
-
 function recoverWithGaps(text, action) {
   // A replacement character marks a byte gap. Never decode across it.
   const encoding = action === "r-u" ? "utf-8" : "gbk";
@@ -324,7 +322,7 @@ function recoverWithGaps(text, action) {
         return decoder.decode(chunk.includes("€") ? restoreEuroBytes(bytes) : bytes);
       }).join("\uFFFD");
     }
-  }).join("\uFFFD").replace(/\uFFFD+/g, lossMarker);
+  }).join("").replace(/\uFFFD+/g, "");
 }
 
 function convertText(text, action) {
@@ -401,9 +399,7 @@ convert.addEventListener("click", () => {
     setResult(result, Array.from(result).length + " 个字符", source);
 
     const hasGaps = (mode.value === "r-u" || mode.value === "r-g") && text.includes("\uFFFD");
-    status.textContent = hasGaps
-      ? "已尝试恢复可读部分。〔无法恢复〕处的原始字节无法从这段乱码确定。"
-      : "转换完成。";
+    status.textContent = hasGaps && !result ? "没有可显示的文字。" : "转换完成。";
     if (needsOriginal) {
       status.textContent = result.includes("\uFFFD")
         ? "结果含有 �，无法仅凭乱码还原原始字节。可点击「取回本次原文」。"
